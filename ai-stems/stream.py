@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Stage 5: AI 4-Stem 3D Spatializer using SCNet (ONNX Runtime CPU) -> 7-Plane ->
-Sony Personal (libxm6_experimental.dll) or Valve Steam Audio v4.8.1 (phonon.dll).
+"""Stage 5: AI 4-Stem 3D Spatializer using dynamic SCNet (rostrumstudios/scnet, MIT,
+ONNX Runtime CPU) -> 7-Plane -> Sony Personal (libxm6_experimental.dll) or
+Valve Steam Audio v4.8.1 (phonon.dll).
 
-Protocol:
-  Reads raw interleaved 48 kHz stereo float32 PCM from stdin in 1024-frame blocks,
-  writes processed 48 kHz stereo float32 PCM to stdout. Never opens an audio device.
+Strict constant-latency FIFO architecture:
+  Never switches between live un-delayed audio and delayed AI audio, eliminating
+  all forward/backward time jumps. Emits brief clean silence while priming the
+  first chunk + safety cushion, then streams 4-stem separated audio strictly in
+  monotonic sample order.
 """
 from __future__ import annotations
 
@@ -12,7 +15,6 @@ import argparse
 import ctypes as C
 import json
 import math
-import os
 from pathlib import Path
 import queue
 import sys
@@ -28,13 +30,14 @@ SAMPLE_RATE_MODEL = 44_100
 BLOCK_FRAMES = 1024
 BLOCK_BYTES = BLOCK_FRAMES * 8
 
-# Verified SCNet ONNX core contract (demixr/scnet-executorch v0.1.2)
+# Dynamic SCNet contract (rostrumstudios/scnet, MIT; benchmarked optimal on i5-1235U @ threads=8)
 N_FFT = 4096
 HOP_LEN = 1024
-SEG_SAMPLES = 343_980  # 7.80 s @ 44.1 kHz
-STEP_SAMPLES = int(SEG_SAMPLES * 0.75)  # 25% overlap (5.85 s hop -> plenty of CPU headroom on i5-1235U)
-OVERLAP_SAMPLES = SEG_SAMPLES - STEP_SAMPLES  # 1.95 s smooth raised-cosine crossfade
-PAD_TRAIL = 1108  # (343980 + 1108) // 1024 + 1 == 338 frames (even # of hops)
+TIME_FRAMES = 128                              # even frame count required by SCNet RFFT
+SEG_SAMPLES = (TIME_FRAMES - 1) * HOP_LEN      # 130,048 samples (~2.95 s @ 44.1 kHz)
+STEP_FRAMES = 96                               # 25% overlap (75% step)
+STEP_SAMPLES = STEP_FRAMES * HOP_LEN           # 98,304 samples (~2.23 s @ 44.1 kHz)
+OVERLAP_SAMPLES = SEG_SAMPLES - STEP_SAMPLES   # 31,744 samples (~0.72 s smooth crossfade)
 SQRT_NFFT = math.sqrt(N_FFT)
 
 # Source order from starrytong/SCNet: ['drums', 'bass', 'other', 'vocals']
@@ -56,18 +59,13 @@ SPEAKER_LAYOUT = (
 
 
 def stft_scnet(waveform: np.ndarray) -> tuple[np.ndarray, float, float]:
-    """waveform: (2, SEG_SAMPLES) float32 -> normalized (1, 4, 2049, 338) float32."""
-    padded = np.pad(waveform, ((0, 0), (0, PAD_TRAIL)), mode="constant")
-    # Match torch.stft(..., center=True, normalized=True, window=None [rect]).
+    """waveform: (2, SEG_SAMPLES) float32 -> normalized (1, 4, 2049, TIME_FRAMES) float32."""
     half = N_FFT // 2
-    centered = np.pad(padded, ((0, 0), (half, half)), mode="reflect")
-    num_frames = (centered.shape[1] - N_FFT) // HOP_LEN + 1  # 338
+    centered = np.pad(waveform, ((0, 0), (half, half)), mode="reflect")
     frames = np.lib.stride_tricks.sliding_window_view(centered, N_FFT, axis=1)[:, ::HOP_LEN, :]
-    # rfft over last axis -> (2, 338, 2049) complex64
     spec_c = (np.fft.rfft(frames, n=N_FFT, axis=-1) / SQRT_NFFT).astype(np.complex64)
-    # -> (2, 2049, 338) -> [L_re, L_im, R_re, R_im]
-    spec_c = np.transpose(spec_c, (0, 2, 1))
-    spec = np.empty((1, 4, spec_c.shape[1], num_frames), dtype=np.float32)
+    spec_c = np.transpose(spec_c, (0, 2, 1))  # (2, 2049, TIME_FRAMES)
+    spec = np.empty((1, 4, spec_c.shape[1], TIME_FRAMES), dtype=np.float32)
     spec[0, 0] = spec_c[0].real
     spec[0, 1] = spec_c[0].imag
     spec[0, 2] = spec_c[1].real
@@ -78,37 +76,32 @@ def stft_scnet(waveform: np.ndarray) -> tuple[np.ndarray, float, float]:
     return norm, mean, std
 
 
-def istft_scnet(out_spec: np.ndarray, mean: float, std: float) -> np.ndarray:
-    """out_spec: (1, 4, 4, 2049, 338) -> (4, 2, SEG_SAMPLES) float32."""
-    spec = out_spec[0] * std + mean  # (4, 4, 2049, 338)
-    n_src, _, n_freq, n_frames = spec.shape
-    padded_len = (n_frames - 1) * HOP_LEN + N_FFT
-    # Exact overlap-add divisor for rectangular window (matches PyTorch istft).
+def istft_scnet(y: np.ndarray, mean: float, std: float) -> np.ndarray:
+    """y: (8, 2049, TIME_FRAMES, 2) -> (4, 2, SEG_SAMPLES) float32."""
+    y_dn = y * std + mean
+    padded_len = (TIME_FRAMES - 1) * HOP_LEN + N_FFT
     win_sum = np.zeros(padded_len, dtype=np.float32)
-    for t in range(n_frames):
-        s = t * HOP_LEN
-        win_sum[s : s + N_FFT] += 1.0
+    for k in range(TIME_FRAMES):
+        win_sum[k * HOP_LEN : k * HOP_LEN + N_FFT] += 1.0
     win_sum = np.maximum(win_sum, 1e-6)
 
-    out = np.empty((n_src, 2, SEG_SAMPLES), dtype=np.float32)
     half = N_FFT // 2
-    for src in range(n_src):
+    stems = np.empty((4, 2, SEG_SAMPLES), dtype=np.float32)
+    for src in range(4):
         for ch in range(2):
-            re = spec[src, ch * 2]
-            im = spec[src, ch * 2 + 1]
-            c = np.transpose(re + 1j * im, (1, 0))  # (338, 2049)
-            time_frames = (np.fft.irfft(c, n=N_FFT, axis=-1) * SQRT_NFFT).astype(np.float32)
+            idx = src * 2 + ch
+            c = np.transpose(y_dn[idx, :, :, 0] + 1j * y_dn[idx, :, :, 1], (1, 0))
+            tf = (np.fft.irfft(c, n=N_FFT, axis=-1) * SQRT_NFFT).astype(np.float32)
             acc = np.zeros(padded_len, dtype=np.float32)
-            for t in range(n_frames):
-                s = t * HOP_LEN
-                acc[s : s + N_FFT] += time_frames[t]
+            for k in range(TIME_FRAMES):
+                s = k * HOP_LEN
+                acc[s : s + N_FFT] += tf[k]
             acc /= win_sum
-            out[src, ch] = acc[half : half + SEG_SAMPLES]
-    return out
+            stems[src, ch] = acc[half : half + SEG_SAMPLES]
+    return stems
 
 
 def simple_decorrelate(sig: np.ndarray, shift: int) -> np.ndarray:
-    """Zero-allocation-friendly circular phase shift/all-pass proxy for height/surround spread."""
     if shift <= 0 or shift >= len(sig):
         return sig
     return np.concatenate((sig[-shift:], sig[:-shift])) * 0.72 + sig * 0.28
@@ -128,7 +121,6 @@ def stems_to_seven_planes(
     other_s = 0.5 * (other_l - other_r)
     drums_s = 0.5 * (drums_l - drums_r)
 
-    # Vocals anchored dead-center (focus controls C vs FL/FR bleed).
     c_plane = voc_m * (0.45 + 0.65 * focus) + bass_m * (0.25 * focus)
     fl_plane = (
         bass_l * 0.90
@@ -143,36 +135,18 @@ def stems_to_seven_planes(
         + other_r * (0.72 - 0.20 * spread)
     )
 
-    # Instruments ("other") + drum ambience wrap into rear surrounds.
     sg = 0.35 + 0.70 * spread
     sl_plane = simple_decorrelate((other_l * 0.65 + other_s * 0.45 + drums_s * 0.35) * sg, 397)
     sr_plane = simple_decorrelate((other_r * 0.65 - other_s * 0.45 - drums_s * 0.35) * sg, 509)
 
-    # Elevated height planes carry shimmering instruments + light vocal halo.
     hg = 0.55 * lift
     tfl_plane = simple_decorrelate((other_l * 0.75 + drums_l * 0.20 + voc_m * 0.12) * hg, 673)
     tfr_plane = simple_decorrelate((other_r * 0.75 + drums_r * 0.20 + voc_m * 0.12) * hg, 769)
 
-    planes = np.stack((c_plane, fl_plane, fr_plane, sl_plane, sr_plane, tfl_plane, tfr_plane))
-    return np.ascontiguousarray(planes, dtype=np.float32)
-
-
-def live_fallback_seven(stereo_block: np.ndarray, focus: float, spread: float, lift: float) -> np.ndarray:
-    """Fast direct stereo -> 7-plane mix used during initial AI chunk priming."""
-    l = stereo_block[:, 0]
-    r = stereo_block[:, 1]
-    m = 0.5 * (l + r)
-    s = 0.5 * (l - r)
-    c = m * (0.45 * focus)
-    fl = l * 0.85
-    fr = r * 0.85
-    sg = 0.35 * spread
-    sl = (s + l * 0.15) * sg
-    sr = (-s + r * 0.15) * sg
-    hg = 0.28 * lift
-    tfl = (s * 0.7 + l * 0.2) * hg
-    tfr = (-s * 0.7 + r * 0.2) * hg
-    return np.ascontiguousarray(np.stack((c, fl, fr, sl, sr, tfl, tfr)), dtype=np.float32)
+    return np.ascontiguousarray(
+        np.stack((c_plane, fl_plane, fr_plane, sl_plane, sr_plane, tfl_plane, tfr_plane)),
+        dtype=np.float32,
+    )
 
 
 def soft_limit(arr: np.ndarray) -> np.ndarray:
@@ -316,7 +290,7 @@ class SteamAudioRenderer:
             raise RuntimeError(f"iplContextCreate failed: {err}")
 
         self.audio_cfg = _IPLAudioSettings(SAMPLE_RATE_IO, BLOCK_FRAMES)
-        hs = _IPLHRTFSettings(0, None, None, 0, 1.0, 1)  # DEFAULT + RMS norm
+        hs = _IPLHRTFSettings(0, None, None, 0, 1.0, 1)
         self.hrtf = C.c_void_p()
         err = self.lib.iplHRTFCreate(self.ctx, C.byref(self.audio_cfg), C.byref(hs), C.byref(self.hrtf))
         if err != 0 or not self.hrtf:
@@ -416,8 +390,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assets", type=Path, default=Path("../experimental-stft"))
     parser.add_argument("--config", type=Path)
-    parser.add_argument("--model", type=Path, default=Path("scnet_cpu.onnx"))
-    parser.add_argument("--threads", type=int, default=6)
+    parser.add_argument("--model", type=Path, default=Path("scnet.onnx"))
+    parser.add_argument("--threads", type=int, default=8)
     args = parser.parse_args()
 
     stage_dir = Path(__file__).resolve().parent
@@ -435,29 +409,40 @@ def main() -> int:
     spread = cfg["ambience_spread"]
     lift = cfg["height_lift"]
 
-    # Queues for asynchronous 4-stem AI inference
+    # Strict constant-latency FIFO queues
     in_q: queue.Queue[np.ndarray | None] = queue.Queue()
     out_lock = threading.Lock()
-    ready_chunks: list[np.ndarray] = []  # list of (7, N_48k)
+    ready_chunks: list[np.ndarray] = []
     stop_event = threading.Event()
-    stats = {"ai_chunks": 0, "ai_avg_s": 0.0, "ai_total_s": 0.0}
+    stats = {"ai_chunks": 0, "ai_avg_s": 0.0, "ai_total_s": 0.0, "underruns": 0}
+
+    # Safety hold after AI chunk #1 lands so chunk #2 always finishes early (~0.75 s cushion).
+    START_HOLD_BLOCKS = 35  # 35 * 1024 / 48000 ≈ 0.75 s
 
     def ai_worker() -> None:
+        # Keep raw 48 kHz input buffer and resample whole overlapping chunks cleanly.
         buf_44k = np.zeros((2, 0), dtype=np.float32)
-        prev_tail_44k: np.ndarray | None = None  # (7, OVERLAP_SAMPLES)
+        prev_tail_44k: np.ndarray | None = None
         fade_in = (0.5 - 0.5 * np.cos(np.linspace(0.0, math.pi, OVERLAP_SAMPLES, dtype=np.float32)))[None, :]
         fade_out = 1.0 - fade_in
+        # Track fractional resample remainder seamlessly by buffering 48 kHz in multiples of 160!
+        buf_48k = np.zeros((2, 0), dtype=np.float32)
 
         while not stop_event.is_set():
             try:
-                item = in_q.get(timeout=0.05)
+                item = in_q.get(timeout=0.02)
             except queue.Empty:
                 continue
             if item is None:
                 break
-            # Resample 48 kHz -> 44.1 kHz (2, N)
-            r44 = resample_poly(item, 147, 160, axis=1).astype(np.float32, copy=False)
-            buf_44k = np.concatenate((buf_44k, r44), axis=1)
+            buf_48k = np.concatenate((buf_48k, item), axis=1)
+            # Exact integer block resampling ratio: 160 @ 48kHz -> 147 @ 44.1kHz (zero drift!)
+            avail_groups = buf_48k.shape[1] // 160
+            if avail_groups > 0:
+                take = avail_groups * 160
+                r44 = resample_poly(buf_48k[:, :take], 147, 160, axis=1).astype(np.float32, copy=False)
+                buf_48k = buf_48k[:, take:]
+                buf_44k = np.concatenate((buf_44k, r44), axis=1)
 
             while buf_44k.shape[1] >= SEG_SAMPLES and not stop_event.is_set():
                 seg = buf_44k[:, :SEG_SAMPLES]
@@ -465,15 +450,15 @@ def main() -> int:
 
                 t0 = time.perf_counter()
                 spec_in, mean, std = stft_scnet(seg)
-                out_spec = session.run(["stems_spec"], {"mix_spec": spec_in})[0]
-                stems = istft_scnet(out_spec, mean, std)
+                out_y = session.run(["y"], {"spec": spec_in})[0]
+                stems = istft_scnet(out_y, mean, std)
                 planes_44k = stems_to_seven_planes(stems, focus, spread, lift)
                 dt = time.perf_counter() - t0
+
                 stats["ai_chunks"] += 1
                 stats["ai_total_s"] += dt
                 stats["ai_avg_s"] = stats["ai_total_s"] / stats["ai_chunks"]
 
-                # Smooth raised-cosine crossfade across chunk boundary
                 if prev_tail_44k is not None:
                     blended = prev_tail_44k * fade_out + planes_44k[:, :OVERLAP_SAMPLES] * fade_in
                     emit_44k = np.concatenate((blended, planes_44k[:, OVERLAP_SAMPLES:STEP_SAMPLES]), axis=1)
@@ -495,22 +480,27 @@ def main() -> int:
     worker.start()
 
     print(
-        f"READY engine=scnet-ai-stems renderer={renderer.name} correction={cfg['correction']} "
-        f"rate={SAMPLE_RATE_IO} channels=2 format=f32le block={BLOCK_FRAMES} threads={args.threads} "
-        f"center_focus={focus:.2f} ambience_spread={spread:.2f} height_lift={lift:.2f}",
+        f"READY engine=scnet-ai-stems-dyn renderer={renderer.name} correction={cfg['correction']} "
+        f"rate={SAMPLE_RATE_IO} channels=2 format=f32le block={BLOCK_FRAMES} frames={TIME_FRAMES} "
+        f"threads={args.threads} center_focus={focus:.2f} ambience_spread={spread:.2f} height_lift={lift:.2f}",
         file=sys.stderr,
         flush=True,
     )
 
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
+    # Feed worker every ~0.10 s (5 blocks = 5120 frames) to minimize startup latency.
+    FEED_BLOCKS = 5
     accum_in: list[np.ndarray] = []
-    accum_frames = 0
-    BATCH_FEED_FRAMES = 48_000 // 2  # feed worker every 0.5 s
 
     out_ring = np.zeros((7, 0), dtype=np.float32)
-    ai_active = False
+    silence_planes = np.zeros((7, BLOCK_FRAMES), dtype=np.float32)
+    primed = False
+    first_chunk_seen = False
+    hold_left = START_HOLD_BLOCKS
     blocks = 0
+    started_block = -1
+    was_starved = False
 
     try:
         while True:
@@ -530,29 +520,44 @@ def main() -> int:
 
             stereo = np.frombuffer(raw, dtype="<f4").reshape(BLOCK_FRAMES, 2)
             accum_in.append(stereo.T.copy())
-            accum_frames += BLOCK_FRAMES
-            if accum_frames >= BATCH_FEED_FRAMES:
+            if len(accum_in) >= FEED_BLOCKS:
                 in_q.put(np.concatenate(accum_in, axis=1))
                 accum_in.clear()
-                accum_frames = 0
 
-            # Pull any completed AI 7-plane chunks into the output ring buffer
             with out_lock:
                 if ready_chunks:
                     out_ring = np.concatenate([out_ring, *ready_chunks], axis=1)
                     ready_chunks.clear()
+                    if not first_chunk_seen:
+                        first_chunk_seen = True
 
-            if out_ring.shape[1] >= BLOCK_FRAMES:
+            if not primed:
+                if first_chunk_seen:
+                    if hold_left <= 0:
+                        primed = True
+                        started_block = blocks
+                        print(
+                            f"AI_PRIMED block={blocks} delay_s={blocks*BLOCK_FRAMES/SAMPLE_RATE_IO:.2f}s "
+                            f"queue_s={out_ring.shape[1]/SAMPLE_RATE_IO:.2f}s",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    else:
+                        hold_left -= 1
+
+            if primed and out_ring.shape[1] >= BLOCK_FRAMES:
                 planes = np.ascontiguousarray(out_ring[:, :BLOCK_FRAMES], dtype=np.float32)
                 out_ring = out_ring[:, BLOCK_FRAMES:]
-                if not ai_active:
-                    # Smooth 21 ms fade from direct live fallback into AI stems
-                    fb = live_fallback_seven(stereo, focus, spread, lift)
-                    alpha = np.linspace(0.0, 1.0, BLOCK_FRAMES, dtype=np.float32)[None, :]
-                    planes = np.ascontiguousarray(fb * (1.0 - alpha) + planes * alpha, dtype=np.float32)
-                    ai_active = True
+                if was_starved:
+                    ramp = np.linspace(0.0, 1.0, BLOCK_FRAMES, dtype=np.float32)[None, :]
+                    planes = np.ascontiguousarray(planes * ramp, dtype=np.float32)
+                    was_starved = False
             else:
-                planes = live_fallback_seven(stereo, focus, spread, lift)
+                if primed:
+                    stats["underruns"] += 1
+                    was_starved = True
+                # Strict constant-latency FIFO: silence during prime or momentary spike, NEVER live jump!
+                planes = silence_planes
 
             out_stereo = renderer.render(planes)
             out_bytes = out_stereo.astype("<f4", copy=False).tobytes()[:received]
@@ -569,8 +574,9 @@ def main() -> int:
         renderer.close()
 
     print(
-        f"RESULT engine=scnet-ai-stems renderer={renderer.name} blocks={blocks} "
-        f"ai_chunks={stats['ai_chunks']} ai_avg_s={stats['ai_avg_s']:.2f}",
+        f"RESULT engine=scnet-ai-stems-dyn renderer={renderer.name} blocks={blocks} "
+        f"primed_block={started_block} ai_chunks={stats['ai_chunks']} "
+        f"ai_avg_s={stats['ai_avg_s']:.2f} underruns={stats['underruns']}",
         file=sys.stderr,
         flush=True,
     )
