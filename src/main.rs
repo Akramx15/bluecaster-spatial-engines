@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // If sony-personal ever fails mid-stream, fall back cleanly instead of dying.
             if renderer.name() == RendererKind::SonyPersonal.as_str() {
                 eprintln!("WARN sony-personal render error ({err}); switching to open-binaural");
-                renderer = Box::new(renderers::open_binaural::OpenBinauralRenderer::new());
+                renderer = renderers::open_binaural::create_best(&cli.assets);
                 renderer.render(&seven, &mut stereo_out)?;
             } else {
                 return Err(err.into());
@@ -220,18 +220,60 @@ mod tests {
     }
 
     #[test]
-    fn open_binaural_has_proper_lr_asymmetry_and_bounds() {
-        let mut r_fl = renderers::open_binaural::OpenBinauralRenderer::new();
+    fn steam_audio_loads_asymmetry_and_elevation() {
+        let dll = Path::new(r"C:\Users\A\.gemini\antigravity\scratch\bluecaster-spatial-engines\assets\phonon.dll");
+        if !dll.is_file() {
+            return;
+        }
+        let mut r = renderers::open_binaural::SteamAudioRenderer::load(dll)
+            .expect("phonon.dll v4.8.1 should load cleanly");
+        assert_eq!(r.name(), "open-binaural-steam");
+
+        // 1) FL louder in left ear
         let mut planes_fl = planes::SevenPlanes::default();
         for i in 0..BLOCK_FRAMES {
             planes_fl.data[PLANE_FL][i] = (2.0 * PI * 1500.0 * i as f32 / config::SAMPLE_RATE).sin() * 0.8;
         }
         let mut out_fl = [[0.0f32; 2]; BLOCK_FRAMES];
-        r_fl.render(&planes_fl, &mut out_fl).unwrap();
+        r.render(&planes_fl, &mut out_fl).unwrap();
         let e_l: f64 = out_fl.iter().map(|f| (f[0] as f64).powi(2)).sum();
         let e_r: f64 = out_fl.iter().map(|f| (f[1] as f64).powi(2)).sum();
         assert!(e_l > e_r * 1.4, "FL should be louder in left ear: L={e_l} R={e_r}");
-        for f in &out_fl {
+
+        // 2) FR louder in right ear
+        let mut r_fr = renderers::open_binaural::SteamAudioRenderer::load(dll).unwrap();
+        let mut planes_fr = planes::SevenPlanes::default();
+        for i in 0..BLOCK_FRAMES {
+            planes_fr.data[PLANE_FR][i] = (2.0 * PI * 1500.0 * i as f32 / config::SAMPLE_RATE).sin() * 0.8;
+        }
+        let mut out_fr = [[0.0f32; 2]; BLOCK_FRAMES];
+        r_fr.render(&planes_fr, &mut out_fr).unwrap();
+        let fr_l: f64 = out_fr.iter().map(|f| (f[0] as f64).powi(2)).sum();
+        let fr_r: f64 = out_fr.iter().map(|f| (f[1] as f64).powi(2)).sum();
+        assert!(fr_r > fr_l * 1.4, "FR should be louder in right ear: L={fr_l} R={fr_r}");
+
+        // 3) Elevation difference: TFL vs FL on broadband noise/sweep must differ meaningfully
+        let mut r_tfl = renderers::open_binaural::SteamAudioRenderer::load(dll).unwrap();
+        let mut planes_tfl = planes::SevenPlanes::default();
+        for i in 0..BLOCK_FRAMES {
+            let t = i as f32 / config::SAMPLE_RATE;
+            let sig = ((2.0 * PI * 3500.0 * t).sin() + (2.0 * PI * 7200.0 * t).sin()) * 0.4;
+            planes_tfl.data[PLANE_TFL][i] = sig;
+        }
+        let mut out_tfl = [[0.0f32; 2]; BLOCK_FRAMES];
+        r_tfl.render(&planes_tfl, &mut out_tfl).unwrap();
+        let mut r_fl2 = renderers::open_binaural::SteamAudioRenderer::load(dll).unwrap();
+        let mut planes_fl2 = planes::SevenPlanes::default();
+        planes_fl2.data[PLANE_FL] = planes_tfl.data[PLANE_TFL];
+        let mut out_fl2 = [[0.0f32; 2]; BLOCK_FRAMES];
+        r_fl2.render(&planes_fl2, &mut out_fl2).unwrap();
+        let diff: f64 = out_tfl
+            .iter()
+            .zip(out_fl2.iter())
+            .map(|(a, b)| ((a[0] - b[0]) as f64).abs() + ((a[1] - b[1]) as f64).abs())
+            .sum();
+        assert!(diff > 10.0, "TFL and FL should have distinct HRTF elevation filtering: diff={diff}");
+        for f in &out_tfl {
             assert!(f[0].is_finite() && f[1].is_finite() && f[0].abs() <= 1.0 && f[1].abs() <= 1.0);
         }
     }

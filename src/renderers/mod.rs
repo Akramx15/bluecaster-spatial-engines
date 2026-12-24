@@ -21,10 +21,10 @@ pub fn create(
                 Ok(r) => Box::new(r),
                 Err(err) => {
                     eprintln!("WARN sony-personal unavailable ({err}); falling back to open-binaural");
-                    Box::new(open_binaural::OpenBinauralRenderer::new())
+                    open_binaural::create_best(assets_dir)
                 }
             }
         }
-        RendererKind::OpenBinaural => Box::new(open_binaural::OpenBinauralRenderer::new()),
+        RendererKind::OpenBinaural => open_binaural::create_best(assets_dir),
     }
 }

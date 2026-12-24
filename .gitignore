@@ -2,3 +2,5 @@
 Cargo.lock
 *.wav
 *.bin
+assets/*.dll
+*.onnx

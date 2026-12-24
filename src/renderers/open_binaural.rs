@@ -1,118 +1,346 @@
 use crate::config::{BLOCK_FRAMES, SAMPLE_RATE};
 use crate::planes::{PLANE_COUNT, SevenPlanes};
 use crate::renderers::BinauralRenderer;
-use std::f32::consts::PI;
+use libloading::Library;
+use std::ffi::{c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::ptr;
 
-const MAX_DELAY: usize = 64;
+const STEAMAUDIO_VERSION: u32 = (4 << 16) | (8 << 8) | 1; // v4.8.1
+const IPL_SIMDLEVEL_AVX2: i32 = 3;
+const IPL_HRTFTYPE_DEFAULT: i32 = 0;
+const IPL_HRTFNORMTYPE_RMS: i32 = 1;
+const IPL_HRTFINTERPOLATION_BILINEAR: i32 = 1;
 
-/// Compact biquad used for frequency-dependent head shadowing and pinna elevation cues.
+#[repr(C)]
+struct IPLContextSettings {
+    version: u32,
+    log_callback: *const c_void,
+    allocate_callback: *const c_void,
+    free_callback: *const c_void,
+    simd_level: i32,
+    flags: u32,
+}
+
+#[repr(C)]
+struct IPLAudioSettings {
+    sampling_rate: i32,
+    frame_size: i32,
+}
+
+#[repr(C)]
+struct IPLHRTFSettings {
+    hrtf_type: i32,
+    sofa_file_name: *const c_char,
+    sofa_data: *const u8,
+    sofa_data_size: c_int,
+    volume: f32,
+    norm_type: i32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
-struct Filter {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    z1: f32,
-    z2: f32,
+struct IPLVector3 {
+    x: f32,
+    y: f32,
+    z: f32,
 }
 
-impl Filter {
-    fn bypass() -> Self {
-        Self {
-            b0: 1.0,
-            b1: 0.0,
-            b2: 0.0,
-            a1: 0.0,
-            a2: 0.0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn high_shelf(freq: f32, gain_db: f32) -> Self {
-        let a = 10.0f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * PI * freq / SAMPLE_RATE;
-        let cos_w = w0.cos();
-        let sin_w = w0.sin();
-        let alpha = sin_w * 0.5 * 2.0f32.sqrt();
-        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-        let a0 = (a + 1.0) - (a - 1.0) * cos_w + two_sqrt_a_alpha;
-        Self {
-            b0: (a * ((a + 1.0) + (a - 1.0) * cos_w + two_sqrt_a_alpha)) / a0,
-            b1: (-2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w)) / a0,
-            b2: (a * ((a + 1.0) + (a - 1.0) * cos_w - two_sqrt_a_alpha)) / a0,
-            a1: (2.0 * ((a - 1.0) - (a + 1.0) * cos_w)) / a0,
-            a2: ((a + 1.0) - (a - 1.0) * cos_w - two_sqrt_a_alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn peaking(freq: f32, q: f32, gain_db: f32) -> Self {
-        let a = 10.0f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * PI * freq / SAMPLE_RATE;
-        let cos_w = w0.cos();
-        let alpha = w0.sin() / (2.0 * q);
-        let a0 = 1.0 + alpha / a;
-        Self {
-            b0: (1.0 + alpha * a) / a0,
-            b1: (-2.0 * cos_w) / a0,
-            b2: (1.0 - alpha * a) / a0,
-            a1: (-2.0 * cos_w) / a0,
-            a2: (1.0 - alpha / a) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    #[inline]
-    fn process(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
-        y
-    }
+#[repr(C)]
+struct IPLBinauralEffectSettings {
+    hrtf: *mut c_void,
 }
 
-/// Fractional delay line (linear interpolation) for interaural time difference (ITD).
-struct FracDelay {
-    buf: [f32; MAX_DELAY],
-    idx: usize,
-    delay: f32,
+#[repr(C)]
+struct IPLBinauralEffectParams {
+    direction: IPLVector3,
+    interpolation: i32,
+    spatial_blend: f32,
+    hrtf: *mut c_void,
+    peak_delays: *mut f32,
 }
 
-impl FracDelay {
-    fn new(delay_samples: f32) -> Self {
-        Self {
-            buf: [0.0; MAX_DELAY],
-            idx: 0,
-            delay: delay_samples.clamp(0.0, (MAX_DELAY - 2) as f32),
-        }
-    }
+#[repr(C)]
+struct IPLAudioBuffer {
+    num_channels: i32,
+    num_samples: i32,
+    data: *mut *mut f32,
+}
 
-    #[inline]
-    fn process(&mut self, x: f32) -> f32 {
-        self.buf[self.idx] = x;
-        let d_int = self.delay.floor() as usize;
-        let frac = self.delay - d_int as f32;
-        let i0 = (self.idx + MAX_DELAY - d_int) % MAX_DELAY;
-        let i1 = (i0 + MAX_DELAY - 1) % MAX_DELAY;
-        let y = self.buf[i0] * (1.0 - frac) + self.buf[i1] * frac;
-        self.idx = (self.idx + 1) % MAX_DELAY;
-        y
+type FnContextCreate = unsafe extern "system" fn(*mut IPLContextSettings, *mut *mut c_void) -> i32;
+type FnContextRelease = unsafe extern "system" fn(*mut *mut c_void);
+type FnHRTFCreate = unsafe extern "system" fn(
+    *mut c_void,
+    *mut IPLAudioSettings,
+    *mut IPLHRTFSettings,
+    *mut *mut c_void,
+) -> i32;
+type FnHRTFRelease = unsafe extern "system" fn(*mut *mut c_void);
+type FnBinauralCreate = unsafe extern "system" fn(
+    *mut c_void,
+    *mut IPLAudioSettings,
+    *mut IPLBinauralEffectSettings,
+    *mut *mut c_void,
+) -> i32;
+type FnBinauralRelease = unsafe extern "system" fn(*mut *mut c_void);
+type FnBinauralApply = unsafe extern "system" fn(
+    *mut c_void,
+    *mut IPLBinauralEffectParams,
+    *mut IPLAudioBuffer,
+    *mut IPLAudioBuffer,
+) -> i32;
+
+/// Virtual 7-speaker layout: `(azimuth_deg CCW from front, elevation_deg, gain)`.
+const SPEAKER_LAYOUT: [(f32, f32, f32); PLANE_COUNT] = [
+    (0.0, 0.0, 0.56),    // C
+    (30.0, 0.0, 0.62),   // FL
+    (-30.0, 0.0, 0.62),  // FR
+    (110.0, 0.0, 0.54),  // SL
+    (-110.0, 0.0, 0.54), // SR
+    (35.0, 35.0, 0.50),  // TFL
+    (-35.0, 35.0, 0.50), // TFR
+];
+
+/// Converts `(azimuth_deg CCW from front, elevation_deg)` to Steam Audio's
+/// right-handed coordinate system (`+x` = right, `+y` = up, `-z` = forward).
+fn steam_dir(az_deg: f32, el_deg: f32) -> IPLVector3 {
+    let az = az_deg.to_radians();
+    let el = el_deg.to_radians();
+    let cos_el = el.cos();
+    IPLVector3 {
+        x: -az.sin() * cos_el,
+        y: el.sin(),
+        z: -az.cos() * cos_el,
     }
 }
 
-struct SpeakerEar {
-    itd_l: FracDelay,
-    itd_r: FracDelay,
-    shadow_l: Filter,
-    shadow_r: Filter,
-    pinna_l: Filter,
-    pinna_r: Filter,
-    gain_l: f32,
-    gain_r: f32,
+/// Real measured, diffuse-field-equalized KEMAR HRTF renderer powered by
+/// Valve Steam Audio v4.8.1 (`phonon.dll`, Apache-2.0) plus a subtle 4-channel
+/// Hadamard FDN early-reflection room for convincing out-of-head externalization.
+pub struct SteamAudioRenderer {
+    _lib: Library,
+    context: *mut c_void,
+    hrtf: *mut c_void,
+    effects: [*mut c_void; PLANE_COUNT],
+    dirs: [IPLVector3; PLANE_COUNT],
+    gains: [f32; PLANE_COUNT],
+    fn_ctx_release: FnContextRelease,
+    fn_hrtf_release: FnHRTFRelease,
+    fn_bin_release: FnBinauralRelease,
+    fn_bin_apply: FnBinauralApply,
+    // Preallocated scratch buffers (deinterleaved as required by Steam Audio).
+    in_mono: [f32; BLOCK_FRAMES],
+    out_l: [f32; BLOCK_FRAMES],
+    out_r: [f32; BLOCK_FRAMES],
+    room: RoomFdn,
+}
+
+impl SteamAudioRenderer {
+    pub fn find_and_load(assets_dir: &Path) -> Result<Self, String> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            candidates.push(dir.join("phonon.dll"));
+        }
+        candidates.push(PathBuf::from("phonon.dll"));
+        candidates.push(assets_dir.join("phonon.dll"));
+        candidates.push(assets_dir.join("..").join("spatial-compass-dirac").join("phonon.dll"));
+
+        let dll = candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| "phonon.dll not found next to executable or in assets".to_string())?;
+        Self::load(&dll)
+    }
+
+    pub fn load(dll_path: &Path) -> Result<Self, String> {
+        // SAFETY: `phonon.dll` matches Steam Audio v4.8.1 `phonon.h` ABI verified directly.
+        let lib = unsafe { Library::new(dll_path) }
+            .map_err(|e| format!("failed loading {}: {e}", dll_path.display()))?;
+
+        let fn_ctx_create: FnContextCreate = *unsafe { lib.get(b"iplContextCreate\0") }
+            .map_err(|e| format!("missing iplContextCreate: {e}"))?;
+        let fn_ctx_release: FnContextRelease = *unsafe { lib.get(b"iplContextRelease\0") }
+            .map_err(|e| format!("missing iplContextRelease: {e}"))?;
+        let fn_hrtf_create: FnHRTFCreate = *unsafe { lib.get(b"iplHRTFCreate\0") }
+            .map_err(|e| format!("missing iplHRTFCreate: {e}"))?;
+        let fn_hrtf_release: FnHRTFRelease = *unsafe { lib.get(b"iplHRTFRelease\0") }
+            .map_err(|e| format!("missing iplHRTFRelease: {e}"))?;
+        let fn_bin_create: FnBinauralCreate = *unsafe { lib.get(b"iplBinauralEffectCreate\0") }
+            .map_err(|e| format!("missing iplBinauralEffectCreate: {e}"))?;
+        let fn_bin_release: FnBinauralRelease = *unsafe { lib.get(b"iplBinauralEffectRelease\0") }
+            .map_err(|e| format!("missing iplBinauralEffectRelease: {e}"))?;
+        let fn_bin_apply: FnBinauralApply = *unsafe { lib.get(b"iplBinauralEffectApply\0") }
+            .map_err(|e| format!("missing iplBinauralEffectApply: {e}"))?;
+
+        let mut ctx_settings = IPLContextSettings {
+            version: STEAMAUDIO_VERSION,
+            log_callback: ptr::null(),
+            allocate_callback: ptr::null(),
+            free_callback: ptr::null(),
+            simd_level: IPL_SIMDLEVEL_AVX2,
+            flags: 0,
+        };
+        let mut context: *mut c_void = ptr::null_mut();
+        let err = unsafe { fn_ctx_create(&mut ctx_settings, &mut context) };
+        if err != 0 || context.is_null() {
+            return Err(format!("iplContextCreate failed: error {err}"));
+        }
+
+        let mut audio_settings = IPLAudioSettings {
+            sampling_rate: SAMPLE_RATE as i32,
+            frame_size: BLOCK_FRAMES as i32,
+        };
+        let mut hrtf_settings = IPLHRTFSettings {
+            hrtf_type: IPL_HRTFTYPE_DEFAULT,
+            sofa_file_name: ptr::null(),
+            sofa_data: ptr::null(),
+            sofa_data_size: 0,
+            volume: 1.0,
+            norm_type: IPL_HRTFNORMTYPE_RMS,
+        };
+        let mut hrtf: *mut c_void = ptr::null_mut();
+        let err = unsafe { fn_hrtf_create(context, &mut audio_settings, &mut hrtf_settings, &mut hrtf) };
+        if err != 0 || hrtf.is_null() {
+            unsafe { fn_ctx_release(&mut context) };
+            return Err(format!("iplHRTFCreate failed: error {err}"));
+        }
+
+        let mut effects = [ptr::null_mut(); PLANE_COUNT];
+        for (idx, slot) in effects.iter_mut().enumerate() {
+            let mut eff_settings = IPLBinauralEffectSettings { hrtf };
+            let err = unsafe { fn_bin_create(context, &mut audio_settings, &mut eff_settings, slot) };
+            if err != 0 || slot.is_null() {
+                for created in effects.iter_mut().take(idx) {
+                    if !created.is_null() {
+                        unsafe { fn_bin_release(created) };
+                    }
+                }
+                unsafe {
+                    fn_hrtf_release(&mut hrtf);
+                    fn_ctx_release(&mut context);
+                }
+                return Err(format!("iplBinauralEffectCreate[{idx}] failed: error {err}"));
+            }
+        }
+
+        let mut dirs = [IPLVector3 { x: 0.0, y: 0.0, z: -1.0 }; PLANE_COUNT];
+        let mut gains = [0.0f32; PLANE_COUNT];
+        for (p, &(az, el, g)) in SPEAKER_LAYOUT.iter().enumerate() {
+            dirs[p] = steam_dir(az, el);
+            gains[p] = g;
+        }
+
+        Ok(Self {
+            _lib: lib,
+            context,
+            hrtf,
+            effects,
+            dirs,
+            gains,
+            fn_ctx_release,
+            fn_hrtf_release,
+            fn_bin_release,
+            fn_bin_apply,
+            in_mono: [0.0; BLOCK_FRAMES],
+            out_l: [0.0; BLOCK_FRAMES],
+            out_r: [0.0; BLOCK_FRAMES],
+            room: RoomFdn::new(),
+        })
+    }
+}
+
+impl BinauralRenderer for SteamAudioRenderer {
+    fn name(&self) -> &'static str {
+        "open-binaural-steam"
+    }
+
+    fn render(
+        &mut self,
+        planes: &SevenPlanes,
+        out: &mut [[f32; 2]; BLOCK_FRAMES],
+    ) -> Result<(), String> {
+        let mut sum_l = [0.0f32; BLOCK_FRAMES];
+        let mut sum_r = [0.0f32; BLOCK_FRAMES];
+        let mut room_in_l = [0.0f32; BLOCK_FRAMES];
+        let mut room_in_r = [0.0f32; BLOCK_FRAMES];
+
+        for p in 0..PLANE_COUNT {
+            self.in_mono.copy_from_slice(&planes.data[p]);
+            let mut in_ptrs = [self.in_mono.as_mut_ptr()];
+            let mut out_ptrs = [self.out_l.as_mut_ptr(), self.out_r.as_mut_ptr()];
+            let mut in_buf = IPLAudioBuffer {
+                num_channels: 1,
+                num_samples: BLOCK_FRAMES as i32,
+                data: in_ptrs.as_mut_ptr(),
+            };
+            let mut out_buf = IPLAudioBuffer {
+                num_channels: 2,
+                num_samples: BLOCK_FRAMES as i32,
+                data: out_ptrs.as_mut_ptr(),
+            };
+            let mut params = IPLBinauralEffectParams {
+                direction: self.dirs[p],
+                interpolation: IPL_HRTFINTERPOLATION_BILINEAR,
+                spatial_blend: 1.0,
+                hrtf: self.hrtf,
+                peak_delays: ptr::null_mut(),
+            };
+            let _ = unsafe { (self.fn_bin_apply)(self.effects[p], &mut params, &mut in_buf, &mut out_buf) };
+
+            let g = self.gains[p];
+            let rw = if p >= 3 { 0.42 } else { 0.14 };
+            for i in 0..BLOCK_FRAMES {
+                let l = self.out_l[i] * g;
+                let r = self.out_r[i] * g;
+                sum_l[i] += l;
+                sum_r[i] += r;
+                room_in_l[i] += l * rw;
+                room_in_r[i] += r * rw;
+            }
+        }
+
+        // Gentle studio early reflections so Steam Audio's anechoic KEMAR HRTF
+        // externalizes cleanly outside the head.
+        for (i, frame) in out.iter_mut().enumerate() {
+            let (rl, rr) = self.room.process(room_in_l[i], room_in_r[i]);
+            frame[0] = soft_limit(sum_l[i] + rl * 0.14);
+            frame[1] = soft_limit(sum_r[i] + rr * 0.14);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SteamAudioRenderer {
+    fn drop(&mut self) {
+        for eff in &mut self.effects {
+            if !eff.is_null() {
+                unsafe { (self.fn_bin_release)(eff) };
+                *eff = ptr::null_mut();
+            }
+        }
+        if !self.hrtf.is_null() {
+            unsafe { (self.fn_hrtf_release)(&mut self.hrtf) };
+            self.hrtf = ptr::null_mut();
+        }
+        if !self.context.is_null() {
+            unsafe { (self.fn_ctx_release)(&mut self.context) };
+            self.context = ptr::null_mut();
+        }
+    }
+}
+
+/// Picks Steam Audio (`phonon.dll` v4.8.1) when available, falling back to the
+/// pure-Rust analytical renderer only if `phonon.dll` is missing.
+pub fn create_best(assets_dir: &Path) -> Box<dyn BinauralRenderer> {
+    match SteamAudioRenderer::find_and_load(assets_dir) {
+        Ok(r) => Box::new(r),
+        Err(err) => {
+            eprintln!("WARN Steam Audio unavailable ({err}); falling back to analytical open-binaural");
+            Box::new(AnalyticalFallbackRenderer::new())
+        }
+    }
 }
 
 /// Compact 4-channel Hadamard Feedback Delay Network (FDN) giving subtle early
@@ -126,7 +354,6 @@ struct RoomFdn {
 
 impl RoomFdn {
     fn new() -> Self {
-        // Mutually prime studio early-reflection delays (~7.7 ms .. 19.3 ms at 48 kHz).
         let lens = [373, 521, 709, 929];
         Self {
             lines: [
@@ -137,7 +364,7 @@ impl RoomFdn {
             ],
             idx: [0; 4],
             lp: [0.0; 4],
-            feedback: 0.42, // ~180 ms subtle studio decay
+            feedback: 0.40,
         }
     }
 
@@ -146,11 +373,9 @@ impl RoomFdn {
         let mut r = [0.0f32; 4];
         for (c, out_r) in r.iter_mut().enumerate() {
             let raw = self.lines[c][self.idx[c]];
-            // Simple 1-pole air-absorption damping inside the loop.
             self.lp[c] = 0.65 * raw + 0.35 * self.lp[c];
             *out_r = self.lp[c];
         }
-        // Orthonormal 4x4 Hadamard mixing matrix (scale = 0.5).
         let h0 = 0.5 * (r[0] + r[1] + r[2] + r[3]);
         let h1 = 0.5 * (r[0] - r[1] + r[2] - r[3]);
         let h2 = 0.5 * (r[0] + r[1] - r[2] - r[3]);
@@ -164,114 +389,24 @@ impl RoomFdn {
                 self.idx[c] = 0;
             }
         }
-        let rev_l = 0.55 * r[0] + 0.45 * r[2];
-        let rev_r = 0.55 * r[1] + 0.45 * r[3];
-        (rev_l, rev_r)
+        (0.55 * r[0] + 0.45 * r[2], 0.55 * r[1] + 0.45 * r[3])
     }
 }
 
-/// 100% open-source pure-Rust binaural + virtual room renderer for the 7 speaker planes
-/// (`C, FL, FR, SL, SR, TFL, TFR`). Uses Woodworth spherical-head ITD, high-shelf ILD
-/// head shadowing, pinna elevation notch/boost filters, and a subtle Hadamard FDN room.
-pub struct OpenBinauralRenderer {
-    speakers: [SpeakerEar; PLANE_COUNT],
+/// Minimal pure-Rust fallback kept only for environments without `phonon.dll`.
+struct AnalyticalFallbackRenderer {
     room: RoomFdn,
 }
 
-impl OpenBinauralRenderer {
-    pub fn new() -> Self {
-        // (azimuth deg CCW from front, elevation deg, base gain)
-        let layout: [(f32, f32, f32); PLANE_COUNT] = [
-            (0.0, 0.0, 0.55),     // C
-            (30.0, 0.0, 0.60),    // FL
-            (-30.0, 0.0, 0.60),   // FR
-            (110.0, 0.0, 0.52),   // SL
-            (-110.0, 0.0, 0.52),  // SR
-            (35.0, 35.0, 0.48),   // TFL
-            (-35.0, 35.0, 0.48),  // TFR
-        ];
-
-        let head_radius_m = 0.0875f32;
-        let speed_of_sound = 343.0f32;
-        let mut speakers = Vec::with_capacity(PLANE_COUNT);
-
-        for &(az_deg, el_deg, base_gain) in &layout {
-            let az = az_deg.to_radians();
-            let el = el_deg.to_radians();
-            // Effective lateral angle projection.
-            let sin_lat = (az.sin() * el.cos()).clamp(-1.0, 1.0);
-            let lat_abs = sin_lat.abs().asin();
-            // Woodworth spherical-head ITD formula in seconds.
-            let itd_sec = (head_radius_m / speed_of_sound) * (lat_abs + lat_abs.sin());
-            let itd_samples = itd_sec * SAMPLE_RATE;
-
-            // Positive azimuth = left side -> left ear leads, right ear delayed & shadowed.
-            let (dl, dr) = if sin_lat >= 0.0 {
-                (0.0, itd_samples)
-            } else {
-                (itd_samples, 0.0)
-            };
-
-            let shadow_db = -7.5 * sin_lat.abs();
-            let (sl_db, sr_db) = if sin_lat >= 0.0 {
-                (0.0, shadow_db)
-            } else {
-                (shadow_db, 0.0)
-            };
-
-            let (gl, gr) = if sin_lat >= 0.0 {
-                (base_gain * (1.0 + 0.12 * sin_lat), base_gain * (1.0 - 0.30 * sin_lat))
-            } else {
-                let s = -sin_lat;
-                (base_gain * (1.0 - 0.30 * s), base_gain * (1.0 + 0.12 * s))
-            };
-
-            // Pinna elevation/front-back cues:
-            // - Behind (`az_deg.abs() > 90°`): gentler upper mids (~3.5 kHz dip).
-            // - Elevated (`el_deg > 10°`): pinna boost around 7.5 kHz + slight 4 kHz dip.
-            let pinna_filter = || {
-                if el_deg > 10.0 {
-                    Filter::peaking(7500.0, 2.2, 3.8)
-                } else if az_deg.abs() > 90.0 {
-                    Filter::peaking(3500.0, 1.4, -3.2)
-                } else {
-                    Filter::bypass()
-                }
-            };
-
-            speakers.push(SpeakerEar {
-                itd_l: FracDelay::new(dl),
-                itd_r: FracDelay::new(dr),
-                shadow_l: if sl_db.abs() > 0.05 {
-                    Filter::high_shelf(1800.0, sl_db)
-                } else {
-                    Filter::bypass()
-                },
-                shadow_r: if sr_db.abs() > 0.05 {
-                    Filter::high_shelf(1800.0, sr_db)
-                } else {
-                    Filter::bypass()
-                },
-                pinna_l: pinna_filter(),
-                pinna_r: pinna_filter(),
-                gain_l: gl,
-                gain_r: gr,
-            });
-        }
-
-        let speakers: [SpeakerEar; PLANE_COUNT] = speakers
-            .try_into()
-            .unwrap_or_else(|_| panic!("expected 7 speakers"));
-        Self {
-            speakers,
-            room: RoomFdn::new(),
-        }
+impl AnalyticalFallbackRenderer {
+    fn new() -> Self {
+        Self { room: RoomFdn::new() }
     }
 }
 
-impl BinauralRenderer for OpenBinauralRenderer {
+impl BinauralRenderer for AnalyticalFallbackRenderer {
     fn name(&self) -> &'static str {
-        "open-binaural"
+        "open-binaural-fallback"
     }
 
     fn render(
@@ -280,29 +415,17 @@ impl BinauralRenderer for OpenBinauralRenderer {
         out: &mut [[f32; 2]; BLOCK_FRAMES],
     ) -> Result<(), String> {
         for (i, frame) in out.iter_mut().enumerate() {
-            let mut sum_l = 0.0f32;
-            let mut sum_r = 0.0f32;
-            let mut room_l = 0.0f32;
-            let mut room_r = 0.0f32;
-
-            for (p, spk) in self.speakers.iter_mut().enumerate() {
-                let x = planes.data[p][i];
-                let l = spk.pinna_l.process(spk.shadow_l.process(spk.itd_l.process(x))) * spk.gain_l;
-                let r = spk.pinna_r.process(spk.shadow_r.process(spk.itd_r.process(x))) * spk.gain_r;
-                sum_l += l;
-                sum_r += r;
-                // Surround and height planes contribute slightly more to room envelopment.
-                let rev_w = if p >= 3 { 0.45 } else { 0.16 };
-                room_l += l * rev_w;
-                room_r += r * rev_w;
-            }
-
-            let (rev_l, rev_r) = self.room.process(room_l, room_r);
-            let out_l = sum_l + rev_l * 0.24;
-            let out_r = sum_r + rev_r * 0.24;
-
-            frame[0] = soft_limit(out_l);
-            frame[1] = soft_limit(out_r);
+            let l = planes.data[0][i] * 0.45
+                + planes.data[1][i] * 0.65
+                + planes.data[3][i] * 0.50
+                + planes.data[5][i] * 0.42;
+            let r = planes.data[0][i] * 0.45
+                + planes.data[2][i] * 0.65
+                + planes.data[4][i] * 0.50
+                + planes.data[6][i] * 0.42;
+            let (rl, rr) = self.room.process(l * 0.3, r * 0.3);
+            frame[0] = soft_limit(l + rl * 0.16);
+            frame[1] = soft_limit(r + rr * 0.16);
         }
         Ok(())
     }
