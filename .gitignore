@@ -2,5 +2,10 @@
 Cargo.lock
 *.wav
 *.bin
+*.dll
 assets/*.dll
 *.onnx
+*.pt
+*.pth
+__pycache__/
+*.pyc

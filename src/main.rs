@@ -128,7 +128,7 @@ mod tests {
     use planes::{PLANE_C, PLANE_FL, PLANE_FR, PLANE_SL, PLANE_SR, PLANE_TFL, PLANE_TFR};
     use renderers::BinauralRenderer;
     use std::f32::consts::PI;
-    use std::path::Path;
+    use std::path::PathBuf;
 
     const ALL_ENGINES: [EngineKind; 4] = [
         EngineKind::CompassDirac,
@@ -221,11 +221,11 @@ mod tests {
 
     #[test]
     fn steam_audio_loads_asymmetry_and_elevation() {
-        let dll = Path::new(r"C:\Users\A\.gemini\antigravity\scratch\bluecaster-spatial-engines\assets\phonon.dll");
+        let dll = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets").join("phonon.dll");
         if !dll.is_file() {
             return;
         }
-        let mut r = renderers::open_binaural::SteamAudioRenderer::load(dll)
+        let mut r = renderers::open_binaural::SteamAudioRenderer::load(&dll)
             .expect("phonon.dll v4.8.1 should load cleanly");
         assert_eq!(r.name(), "open-binaural-steam");
 
@@ -241,7 +241,7 @@ mod tests {
         assert!(e_l > e_r * 1.4, "FL should be louder in left ear: L={e_l} R={e_r}");
 
         // 2) FR louder in right ear
-        let mut r_fr = renderers::open_binaural::SteamAudioRenderer::load(dll).unwrap();
+        let mut r_fr = renderers::open_binaural::SteamAudioRenderer::load(&dll).unwrap();
         let mut planes_fr = planes::SevenPlanes::default();
         for i in 0..BLOCK_FRAMES {
             planes_fr.data[PLANE_FR][i] = (2.0 * PI * 1500.0 * i as f32 / config::SAMPLE_RATE).sin() * 0.8;
@@ -253,7 +253,7 @@ mod tests {
         assert!(fr_r > fr_l * 1.4, "FR should be louder in right ear: L={fr_l} R={fr_r}");
 
         // 3) Elevation difference: TFL vs FL on broadband noise/sweep must differ meaningfully
-        let mut r_tfl = renderers::open_binaural::SteamAudioRenderer::load(dll).unwrap();
+        let mut r_tfl = renderers::open_binaural::SteamAudioRenderer::load(&dll).unwrap();
         let mut planes_tfl = planes::SevenPlanes::default();
         for i in 0..BLOCK_FRAMES {
             let t = i as f32 / config::SAMPLE_RATE;
@@ -262,7 +262,7 @@ mod tests {
         }
         let mut out_tfl = [[0.0f32; 2]; BLOCK_FRAMES];
         r_tfl.render(&planes_tfl, &mut out_tfl).unwrap();
-        let mut r_fl2 = renderers::open_binaural::SteamAudioRenderer::load(dll).unwrap();
+        let mut r_fl2 = renderers::open_binaural::SteamAudioRenderer::load(&dll).unwrap();
         let mut planes_fl2 = planes::SevenPlanes::default();
         planes_fl2.data[PLANE_FL] = planes_tfl.data[PLANE_TFL];
         let mut out_fl2 = [[0.0f32; 2]; BLOCK_FRAMES];
@@ -280,12 +280,15 @@ mod tests {
 
     #[test]
     fn sony_personal_loads_and_renders_when_present() {
-        let stage_dir = Path::new(r"C:\Users\A\AppData\Roaming\BlueCaster\stages\experimental-stft");
+        let Some(appdata) = std::env::var_os("APPDATA") else {
+            return;
+        };
+        let stage_dir = PathBuf::from(appdata).join("BlueCaster").join("stages").join("experimental-stft");
         if !stage_dir.join("libxm6_experimental.dll").is_file() {
             return;
         }
         let mut renderer = renderers::sony_personal::SonyPersonalRenderer::load(
-            stage_dir,
+            &stage_dir,
             CorrectionKind::None,
         )
         .expect("sony-personal DLL should load");
